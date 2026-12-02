@@ -1,4 +1,5 @@
 import base64
+from contextlib import closing
 from pathlib import Path
 import io
 import json
@@ -105,6 +106,35 @@ class VideoQueueTests(unittest.TestCase):
             self.assertEqual(video_queue.get(first)['status'], 'failed')
             self.assertEqual(video_queue.earliest()['id'], second)
             self.assertEqual(video_queue.remove(first), 204)
+
+    def test_unlimited_history_preserves_active_limit(self):
+        with tempfile.TemporaryDirectory() as d:
+            with patch.object(queue, 'launch') as launch:
+                queue.main(['start', '--state', d])
+            args = launch.call_args.args[0]
+            self.assertEqual(args.max_jobs, 1000)
+            self.assertEqual(args.max_retained, 0)
+            args.max_jobs = 2
+            video_queue = queue.VideoQueue(args)
+            video_queue.recover()
+            with closing(video_queue.db()) as db:
+                db.execute('BEGIN')
+                db.executemany("INSERT INTO jobs (id,state) VALUES (?,?)",
+                               ((f'history-{i}', 'succeeded' if i % 2 else 'failed') for i in range(10001)))
+                db.commit()
+            first = video_queue.submit({'model': 'm1'})['id']
+            self.assertEqual(video_queue.earliest()['id'], first)
+            self.assertIsNotNone(video_queue.submit({'model': 'm2'}))
+            self.assertIsNone(video_queue.submit({'model': 'm3'}))
+
+    def test_explicit_retained_limit_still_applies(self):
+        with tempfile.TemporaryDirectory() as d:
+            video_queue = queue.VideoQueue(SimpleNamespace(state=Path(d), max_jobs=2, max_retained=3))
+            video_queue.recover()
+            with closing(video_queue.db()) as db:
+                db.executemany("INSERT INTO jobs (id,state) VALUES (?,'succeeded')",
+                               ((f'history-{i}',) for i in range(3)))
+            self.assertIsNone(video_queue.submit({'model': 'm1'}))
 
     def test_recovers_published_video_after_archive_root_change(self):
         with tempfile.TemporaryDirectory() as d:

@@ -234,7 +234,7 @@ class VideoQueue:
             db.execute('BEGIN IMMEDIATE')
             if db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('queued','running')").fetchone()[0] >= self.args.max_jobs:
                 return None
-            if db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0] >= self.args.max_retained:
+            if self.args.max_retained > 0 and db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0] >= self.args.max_retained:
                 return None
             db.execute("INSERT INTO jobs (id,request,state,created,updated) VALUES (?,?,'queued',?,?)",
                        (job_id, json.dumps(body, ensure_ascii=False, allow_nan=False), now, now))
@@ -675,12 +675,14 @@ def main(argv=None):
     p.add_argument('--ffmpeg', default='ffmpeg', help='FFmpeg 命令或绝对路径')
     p.add_argument('--timeout', type=int, default=3600, help='上游 I/O 与单次编码超时（秒）')
     p.add_argument('--bitrate', default='8M', help='VideoToolbox 目标码率')
-    p.add_argument('--max-jobs', type=int, default=32, help='最大活动任务数')
-    p.add_argument('--max-retained', type=int, default=256, help='所有任务记录数量上限')
+    p.add_argument('--max-jobs', type=int, default=1000, help='最大活动任务数（等待中＋运行中，默认 1000）')
+    p.add_argument('--max-retained', type=int, default=0, help='所有任务记录数量上限（默认 0，不限制）')
     p.add_argument('--json', action='store_true', help='仅 status：输出只读 JSON 状态')
     args = p.parse_args(argv)
     if not (1 <= args.port <= 65535 and 1 <= args.upstream_port <= 65535 and args.timeout > 0
-            and 0 < args.max_jobs <= args.max_retained and re.fullmatch(r'[1-9][0-9]*[kKmM]?', args.bitrate)):
+            and args.max_jobs > 0 and args.max_retained >= 0
+            and (args.max_retained == 0 or args.max_jobs <= args.max_retained)
+            and re.fullmatch(r'[1-9][0-9]*[kKmM]?', args.bitrate)):
         p.error('端口、超时、队列上限或码率无效')
     args.state = args.state.expanduser().resolve()
     if args.output_dir:

@@ -26,8 +26,15 @@ from benchmark_discovery import discover, choose, resolve_tokenizer, default_mod
 
 PACKAGE = 'aiperf==0.13.0'
 DEFAULT_URL = 'http://127.0.0.1:11234/v1'
-DEFAULT_CONCURRENCY = (1, 4, 8)
+DEFAULT_CONCURRENCY = (1, 2, 4, 8)
+# 并发预设：key 供内部引用，label 供菜单展示；第一项为默认。
+CONCURRENCY_PROFILES = (
+    ('standard', '标准四档  1 / 2 / 4 / 8', DEFAULT_CONCURRENCY),
+    ('high', '高并发四档  1 / 2 / 4 / 16（16 并发单档耗时最长）', (1, 2, 4, 16)),
+)
 DEFAULT_REQUEST_COUNT = 16
+# aiperf 的三档运行界面；dashboard 是 Textual 实时面板，需要真实终端。
+UI_TYPES = ('dashboard', 'simple', 'none')
 MAX_REPORT_BYTES = 20_000_000
 # 摘要列：metric tag -> (标题, 单位)
 SUMMARY_METRICS = (
@@ -84,6 +91,87 @@ def concurrencies(value: str) -> tuple[int, ...]:
     return tuple(numbers)
 
 
+def normalize_level_text(value: str) -> str:
+    """把中文逗号、顿号、分号与空白统一成英文逗号，供自定义输入使用。"""
+    return re.sub(r'[\s，、；;]+', ',', (value or '').strip()).strip(',')
+
+
+# 自定义输入处的返回键：b / back / q / 返回 / 0；Esc 另按前缀识别（终端可能附带控制序列）。
+BACK_TOKENS = ('b', 'back', '返回', 'q', 'quit', 'exit', 'esc', '0')
+
+
+class UserBack(Exception):
+    """在并发档位菜单处选择返回上一级（回到 Benchmark 菜单），不是测试失败。"""
+
+
+def is_back_input(value: str) -> bool:
+    """判断是否为“返回上一级”：Esc 键在多数终端读成单独 \\x1b 或带控制序列。"""
+    text = (value or '').strip()
+    return text.startswith('\x1b') or text.lower() in BACK_TOKENS
+
+
+def _print_level_menu():
+    print('选择并发档位（每档独立预热 + 独立测量，档位越多总耗时越长）：')
+    for index, (_, label, _) in enumerate(CONCURRENCY_PROFILES, 1):
+        print('  %d. %s%s' % (index, label, '（默认）' if index == 1 else ''))
+    print('  %d. 自定义' % (len(CONCURRENCY_PROFILES) + 1))
+    print('  0、q 或 Esc 返回上一级。')
+
+
+def choose_levels(input_fn=input, interactive=None) -> tuple[int, ...]:
+    """终端里选择并发预设或自定义；非交互环境（管道、自动化、测试）用默认 1/2/4/8。"""
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+    if not interactive:
+        return DEFAULT_CONCURRENCY
+    _print_level_menu()
+    while True:
+        try:
+            choice = (input_fn('选择 [1]：') or '').strip()
+        except EOFError as exc:
+            raise ValueError('未选择并发档位，已取消；也可用 --concurrency 直接指定。') from exc
+        if choice and is_back_input(choice):
+            raise UserBack()
+        if not choice or choice == '1':
+            return DEFAULT_CONCURRENCY
+        if choice.isdigit() and 2 <= int(choice) <= len(CONCURRENCY_PROFILES):
+            return CONCURRENCY_PROFILES[int(choice) - 1][2]
+        if choice == str(len(CONCURRENCY_PROFILES) + 1):
+            custom = ask_custom_levels(input_fn)
+            if custom is not None:
+                return custom
+            print('  已返回档位选择。')
+            _print_level_menu()
+            continue
+        print('  请输入 1–%d 的编号、直接回车用默认 1/2/4/8，或 0/q/Esc 返回上一级。'
+              % (len(CONCURRENCY_PROFILES) + 1))
+
+
+def ask_custom_levels(input_fn=input, attempts: int = 3):
+    """自定义并发输入；b/q/0/Esc 回到上一级，最多尝试 attempts 次，失败也回到上一级。"""
+    print('输入并发档位（1–1024 的整数，逗号或空格分隔，最多 8 档；b、q、0 或 Esc 返回）：')
+    print('  示例：1, 2, 4, 8     或     1 2 4 16')
+    for remaining in range(attempts, 0, -1):
+        try:
+            text = (input_fn('自定义并发（b/q/0/Esc 返回）：') or '').strip()
+            if is_back_input(text):
+                return None
+            if not text:
+                print('  未输入，使用默认 1/2/4/8。')
+                return DEFAULT_CONCURRENCY
+            levels = concurrencies(normalize_level_text(text))
+        except EOFError as exc:
+            raise ValueError('未输入并发档位，已取消；也可用 --concurrency 1,2,4,16 直接指定。') from exc
+        except ValueError as exc:
+            hint = '，还可尝试 %d 次' % (remaining - 1) if remaining > 1 else ''
+            print('  格式有误：%s%s' % (exc, hint))
+            continue
+        print('  已采用 %d 档：%s' % (len(levels), ' / '.join(str(level) for level in levels)))
+        return levels
+    print('  连续 %d 次无法解析，返回上一级；也可用 --concurrency 1,2,4,16 直接指定。' % attempts)
+    return None
+
+
 def default_report_directory() -> Path:
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S_%fZ')
     return ROOT / 'output' / 'reports' / ('aiperf-benchmark-' + stamp + '-' + '%08x' % random.getrandbits(32))
@@ -135,13 +223,13 @@ def tokenizer_choice(model_row, models_dir: Path) -> dict:
 
 def command(uvx: str, base: str, model: str, tokenizer: str, levels: tuple[int, ...],
             request_count: int, duration: float | None, warmup: int, timeout: float,
-            artifacts: Path, plot: bool) -> list[str]:
+            artifacts: Path, plot: bool, ui: str = 'simple') -> list[str]:
     cmd = [uvx, '--no-config', '--from', PACKAGE, 'aiperf', 'profile',
            '--url', base, '--model', model,
            '--endpoint-type', 'chat', '--streaming',
            '--tokenizer', tokenizer,
            '--concurrency', ','.join(str(level) for level in levels),
-           '--ui-type', 'simple',
+           '--ui-type', ui,
            '--artifact-dir', str(artifacts),
            '--request-timeout-seconds', '%g' % timeout]
     if duration is not None:
@@ -376,9 +464,20 @@ def ensure_dir(path: Path, mode: int | None = None) -> None:
         path.mkdir(parents=True, mode=mode)
 
 
+def resolve_ui(ui: str | None) -> str:
+    """决定本次 aiperf 的运行界面：显式指定优先；未指定时交互终端用 dashboard，否则 simple。"""
+    interactive = sys.stdout.isatty() and sys.stdin.isatty()
+    if ui is None:
+        return 'dashboard' if interactive else 'simple'
+    if ui == 'dashboard' and not interactive:
+        print('提示：当前输出不是交互终端，Textual 实时面板无法渲染，本次改用 simple 进度条。')
+        return 'simple'
+    return ui
+
+
 def run(uvx: str, base: str, model: str, tokenizer: dict, levels: tuple[int, ...],
         request_count: int, duration: float | None, warmup: int, timeout: float,
-        directory: Path, parent: Path, plot: bool, note: str) -> int:
+        directory: Path, parent: Path, plot: bool, note: str, ui: str | None = None) -> int:
     ensure_dir(directory)
     artifacts = directory / 'artifacts'
     ensure_dir(artifacts, 0o700)
@@ -386,47 +485,69 @@ def run(uvx: str, base: str, model: str, tokenizer: dict, levels: tuple[int, ...
     ensure_dir(cache, 0o700)
     runtime = directory / 'runtime-home'
     ensure_dir(runtime, 0o700)
+    ui = resolve_ui(ui)
     cmd = command(uvx, base, model, str(tokenizer['value']), levels, request_count,
-                  duration, warmup, timeout, artifacts, plot)
+                  duration, warmup, timeout, artifacts, plot, ui)
     stop_desc = ('每档 %g 秒' % duration) if duration is not None else ('每档 %d 请求' % request_count)
     record = {'schema_version': 1, 'created': dt.datetime.now(dt.timezone.utc).isoformat(),
               'tool': PACKAGE, 'base_url': base, 'model': model, 'tokenizer': tokenizer,
               'concurrency': list(levels), 'request_count': request_count, 'duration_s': duration,
               'warmup_requests': warmup, 'warmup_concurrency': 1 if warmup else 0,
-              'streaming': True, 'endpoint_type': 'chat', 'auto_plot': plot,
+              'streaming': True, 'endpoint_type': 'chat', 'auto_plot': plot, 'ui_type': ui,
               'request_timeout_s': timeout, 'note': note, 'command': cmd, 'exit_code': None}
     write_json(directory / 'run.json', record)
     print('报告目录：%s' % directory.resolve())
     print('准备隔离环境并启动 aiperf；首次运行会联网安装 %s（只下载 Python 包，不下载模型权重）。' % PACKAGE)
-    print('下方为 aiperf 原始输出（Ctrl-C 中断）。', flush=True)
+    if ui == 'dashboard':
+        print('aiperf 将接管终端显示实时面板（当前请求数、并发与延迟）；面板内按 q 退出，Ctrl-C 终止测试。', flush=True)
+    elif ui == 'none':
+        print('不显示进度界面，仅保留 aiperf 日志（Ctrl-C 中断）。', flush=True)
+    else:
+        print('下方为 aiperf 原始输出（进度条原地刷新；Ctrl-C 中断）。', flush=True)
     log_path = directory / 'run.log'
     process = None
     code = 1
+    if ui == 'dashboard':
+        # Textual 全屏重绘需要真实终端：直接继承 stdin/stdout/stderr，不再经日志转发。
+        log_path.write_text('dashboard 模式：aiperf 输出直连终端，未逐行记录；指标与产物仍在 artifacts/。\n',
+                            encoding='utf-8')
     try:
-        with log_path.open('xb') as log:
-            process = subprocess.Popen(cmd, cwd=str(directory), env=clean_environment(runtime, cache),
-                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                       start_new_session=True)
-            decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
-            started = last = time.monotonic()
-            with log_path.open('rb') as reader:
-                while process.poll() is None:
-                    pump(sys.stdout, reader, decoder)
-                    time.sleep(0.2)
-                    now = time.monotonic()
-                    if now - last >= 30:
-                        print('[已运行 %d 秒 · 等待压测进展（Ctrl-C 中断）]' % int(now - started), flush=True)
-                        last = now
-                while pump(sys.stdout, reader, decoder):
-                    pass
-        code = process.returncode
+        if ui != 'dashboard':
+            with log_path.open('xb') as log:
+                process = subprocess.Popen(cmd, cwd=str(directory), env=clean_environment(runtime, cache),
+                                           stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                           start_new_session=True)
+                decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+                started = last = time.monotonic()
+                with log_path.open('rb') as reader:
+                    while process.poll() is None:
+                        pump(sys.stdout, reader, decoder)
+                        time.sleep(0.2)
+                        now = time.monotonic()
+                        if now - last >= 30:
+                            print('[已运行 %d 秒 · 等待压测进展（Ctrl-C 中断）]' % int(now - started), flush=True)
+                            last = now
+                    while pump(sys.stdout, reader, decoder):
+                        pass
+            code = process.returncode
+        else:
+            sys.stdout.flush()  # 面板接管屏幕前先把我们的提示刷出去，避免交错
+            process = subprocess.Popen(cmd, cwd=str(directory), env=clean_environment(runtime, cache))
+            code = process.wait()
     except KeyboardInterrupt:
         if process is not None and process.poll() is None:
-            os.killpg(process.pid, 15)
+            # dashboard 与父进程同组，Ctrl-C 已同时发给子进程；其余模式子进程自成会话，需按组终止。
+            if ui == 'dashboard':
+                process.terminate()
+            else:
+                os.killpg(process.pid, 15)
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                os.killpg(process.pid, 9)
+                if ui == 'dashboard':
+                    process.kill()
+                else:
+                    os.killpg(process.pid, 9)
                 process.wait()
         record['interrupted'] = True
         print('\n已中断；保留已生成的产物，不重试。')
@@ -454,6 +575,8 @@ def run(uvx: str, base: str, model: str, tokenizer: dict, levels: tuple[int, ...
         notes.append('未找到同源 tokenizer，使用 aiperf 内置近似词表；token 类指标存在系统偏差，延迟与并发结论仍有效。')
     if warmup:
         notes.append('预热与正式阶段共用同一合成语料生成器，可能命中服务端前缀缓存，使 TTFT 偏低。')
+    if ui == 'dashboard':
+        notes.append('本次使用 dashboard 实时面板，aiperf 输出直连终端，未逐行记录日志；指标与产物来自 artifacts/。')
     if code != 0:
         notes.append('aiperf 退出码 %s；已生成的产物保留，未解析到的指标不补零、不推断。' % code)
     meta = {'created': record['created'][:19].replace('T', ' ') + ' UTC',
@@ -494,14 +617,16 @@ def main(argv=None) -> int:
     parser.add_argument('--root', default=str(Path.home() / 'AI'), help='兼容工具包参数；不用于选择接口')
     parser.add_argument('--models-dir', help='模型根目录；默认沿用菜单保存的设置')
     parser.add_argument('--model', help='精确模型 ID；省略时自动选择唯一模型或交互选择')
-    parser.add_argument('--concurrency', default='1,4,8', help='并发档位，逗号分隔（默认 1,4,8，最多 8 档）')
-    parser.add_argument('--request-count', type=int, default=DEFAULT_REQUEST_COUNT, help='每档请求数（默认 40）')
+    parser.add_argument('--concurrency', default=None, help='并发档位，逗号分隔（默认 1,2,4,8，最多 8 档）；省略时在终端里选择 1/2/4/8、1/2/4/16 或自定义')
+    parser.add_argument('--request-count', type=int, default=DEFAULT_REQUEST_COUNT, help='每档请求数（默认 %d）' % DEFAULT_REQUEST_COUNT)
     parser.add_argument('--duration', type=float, help='每档按时长停止（秒），与 --request-count 互斥')
     parser.add_argument('--warmup', type=int, default=1, help='每档预热次数，并发固定为 1；0 表示不预热（默认 1）')
     parser.add_argument('--tokenizer', help='覆盖分词器：本地目录、HF 仓库或 builtin；默认自动匹配同源词表')
     parser.add_argument('--output', help='报告父目录；默认项目内 output/reports，每次新建时间戳子目录')
     parser.add_argument('--timeout', type=float, default=600, help='单请求超时秒数（默认 600）')
     parser.add_argument('--no-plot', action='store_true', help='不请求 aiperf 生成 PNG 图表')
+    parser.add_argument('--ui-type', '--ui', dest='ui_type', choices=UI_TYPES, default=None,
+                        help='运行界面：dashboard=实时面板（默认，需交互终端），simple=进度条并保留 run.log，none=仅日志；非终端下 dashboard 自动降级为 simple')
     parser.add_argument('--note', default='', help='报告备注；仅记录，不修改服务设置')
     args = parser.parse_args(argv)
     given = sys.argv[1:] if argv is None else list(argv)
@@ -516,7 +641,7 @@ def main(argv=None) -> int:
     if not 1 <= args.request_count <= 100000:
         parser.error('--request-count 范围：1–100000')
     try:
-        levels = concurrencies(args.concurrency)
+        levels = concurrencies(args.concurrency) if args.concurrency is not None else None
         models_dir = validate_model_root(args.models_dir if args.models_dir is not None else default_model_root())
         validate_model_root(args.root)
     except (ValueError, OSError) as exc:
@@ -555,13 +680,24 @@ def main(argv=None) -> int:
             print('提示：未确定同源 tokenizer，使用 builtin 近似词表；token 数为估算。')
         elif tokenizer.get('needs_network'):
             print('提示：本地未找到同源词表，将从 Hugging Face 下载 %s 的 tokenizer 文件（不下载权重）。' % tokenizer['value'])
+        if levels is None:
+            levels = choose_levels()
         print('\n接口：%s\n模型：%s\n并发档位：%s\n%s\n预热：%s'
               % (aiperf_base(url), model, ', '.join(map(str, levels)),
                  ('每档 %g 秒' % args.duration) if args.duration is not None else ('每档 %d 请求' % args.request_count),
                  ('每档 %d 次（并发 1）' % args.warmup) if args.warmup else '不预热'))
+        print('总请求约 %d 个（%d 档 ×（每档 %d + 预热 %d））'
+              % (len(levels) * (args.request_count + args.warmup), len(levels), args.request_count, args.warmup))
+        ui = resolve_ui(args.ui_type)
+        print('运行界面：%s' % {'dashboard': 'dashboard 实时面板（当前请求数、并发、延迟）',
+                             'simple': 'simple 进度条（同时写入 run.log）',
+                             'none': 'none 仅日志'}[ui])
         print('报告目录：%s' % directory.resolve())
         return run(uvx, aiperf_base(url), model, tokenizer, levels, args.request_count, args.duration,
-                   args.warmup, args.timeout, directory, parent, not args.no_plot, args.note)
+                   args.warmup, args.timeout, directory, parent, not args.no_plot, args.note, ui)
+    except UserBack:
+        print('\n已返回上一级。')
+        return 0
     except EOFError:
         print('\n已取消。')
         return 0

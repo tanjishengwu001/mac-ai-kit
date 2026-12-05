@@ -143,7 +143,7 @@ Mac AI Kit · 本地 AI 创作工坊
                       logs --service audio --follow（Ctrl+C 仅退出查看）
   benchmark           Llama benchmark（通用接口测试）
   mlx-video-queue     MiniMax H3 常驻视频队列（start / stop / status / run）
-  mlx-benchmark       MLX-Serve 长上下文 benchmark（0 / 50K / 100K / 200K）
+  mlx-benchmark       MLX-Serve 长上下文 benchmark（默认四档，可选五档或自定义）
   aiperf-benchmark    AIPerf 多并发压力测试（延迟、吞吐与错误率）
   remote              配置 Remotion Remote（仅写配置，不启动服务）
                       可选：--project 已有工程目录
@@ -461,7 +461,7 @@ benchmark_menu() {
     UI_BACK_LABEL=返回
     ui_select 'Benchmark' \
       'Llama benchmark' '0、50K、100K、200K 上下文吞吐测试；PP 计时不兼容 MLX-Serve、oMLX 等框架的空 role 消息。' \
-      'MLX-Serve 长上下文 benchmark' '0、50K、100K、200K 四档测试' \
+      'MLX-Serve 长上下文 benchmark' '0、50K、100K、200K 四档测试；可选扩展五档或自定义档位。' \
       'AIPerf 并发压力测试' '多并发下的首 token 延迟、吞吐与错误率；与长上下文测试口径不同，不可直接互比。'
     case "$UI_CHOICE" in
       0|q) return "$code" ;;

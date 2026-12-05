@@ -28,6 +28,14 @@ def _fmt(value: Any, digits: int = 1, suffix: str = '') -> str:
     return '—' if n is None else f'{n:,.{digits}f}{suffix}'
 
 
+def _depth_text(value: Any) -> str:
+    """档位文案：0 / 50K / 100K；非整千保持完整数字，不做四舍五入。"""
+    n = _number(value)
+    if n is None:
+        return '未知'
+    return '0' if n == 0 else (f'{n / 1000:,.0f}K' if n >= 1000 and n % 1000 == 0 else f'{n:,.0f}')
+
+
 def _get(run: dict, *keys: str) -> Any:
     for key in keys:
         if key in run and run[key] is not None:
@@ -180,17 +188,32 @@ def render_report(report: dict[str, Any]) -> str:
     config_json = _esc(json.dumps(config_data, ensure_ascii=False, indent=2, default=str))
     ttft = best('ttft', minimum=True)
     generated_at = report.get('generated_at', metadata.get('finished_at') or metadata.get('started_at') or report.get('started_at', '未记录'))
+    # 档位文案从报告数据推导，自定义档位时不沿用固定的 50K/100K/200K 文案。
+    target_list = sorted(set(t for t in (_number(_metric(r, 'target')) for r in runs) if t is not None))
+    if not target_list and isinstance(config, dict):
+        target_list = sorted(set(t for t in (_number(v) for v in (config.get('targets') or [])) if t is not None))
+    config_depths = config.get('background_depths') if isinstance(config, dict) else None
+    if isinstance(config_depths, list) and config_depths:
+        depth_labels = [_depth_text(d) for d in config_depths]
+    else:
+        depth_labels = [_depth_text(t) for t in target_list]
+    depths_text = ' / '.join(depth_labels) or '未记录'
+    pp_tokens = _number(config.get('pp_tokens')) if isinstance(config, dict) else None
+    pp_text = _fmt(pp_tokens, 0) if pp_tokens is not None else '2,048'
+    output_target = _fmt(config.get('max_tokens', 480), 0) if isinstance(config, dict) else '480'
+    targets_text = ' / '.join(_fmt(t, 0) for t in target_list) or '未记录'
+    count_text = {1: '一', 2: '两', 3: '三', 4: '四', 5: '五', 6: '六', 7: '七', 8: '八'}.get(len(depth_labels), '%d ' % len(depth_labels))
     page = '''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MLX-Serve 长上下文 benchmark</title><style>
 :root{color-scheme:light;--ink:#14243b;--muted:#65758a;--blue:#2469df;--orange:#ea8730}*{box-sizing:border-box}body{margin:0;background:#f4f7fb;color:var(--ink);font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;font-size:14px;line-height:1.55}main{max-width:1200px;margin:auto;padding:44px 28px 32px}.eyebrow{color:var(--blue);font-size:11px;font-weight:800;letter-spacing:2px}h1{font-size:34px;line-height:1.2;margin:10px 0 12px;overflow-wrap:anywhere}h2{font-size:16px;margin:0 0 20px}h2 span{float:right;color:var(--muted);font-size:12px;font-weight:400}.subtitle,.hint{color:var(--muted)}.subtitle{margin:0 0 22px}.hint{font-size:12px;margin:12px 0 0}.chips{display:flex;gap:9px;flex-wrap:wrap;margin-bottom:26px}.chip{padding:8px 12px;border:1px solid #e2e9f1;background:white;border-radius:8px;max-width:100%;overflow-wrap:anywhere}.chip span{color:var(--muted);margin-right:8px;font-size:11px}.chip strong{font-size:12px;font-weight:600}.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:24px 0}.card,.panel{background:white;border:1px solid #e2e9f1;border-radius:14px;padding:23px}.card{border-top:3px solid var(--blue)}.card.orange{border-top-color:var(--orange)}.card label{color:var(--muted);font-size:12px}.value{font-weight:750;font-size:38px;line-height:1.3;letter-spacing:-1px;margin:10px 0}.value span{font-size:14px;font-weight:400;color:var(--muted);letter-spacing:0}.card p{color:var(--muted);font-size:11px;margin:0}.charts{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:20px}svg{width:100%;display:block}.axis{fill:#738298;font-size:11px}.point{fill:#344761;font-size:12px;font-weight:600}.notice{padding:15px 18px;background:#fff8ef;border:1px solid #f2dcc0;border-radius:10px;color:#805322;font-size:12px}.table-panel{margin:20px 0;padding:23px 0}.table-panel h2,.table-panel .hint{padding:0 23px}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:12px}th{text-align:right;font-size:10px;color:var(--muted);background:#f8fafd;font-weight:600;padding:14px 12px;border-bottom:1px solid #e2e9f1}td{text-align:right;padding:17px 12px;border-bottom:1px solid #edf1f6;font-variant-numeric:tabular-nums}th:first-child,td:first-child{text-align:left;padding-left:23px}td.status{text-align:left;white-space:normal;min-width:110px;max-width:250px}small{display:block;color:#a35b22;overflow-wrap:anywhere;margin-top:5px}.empty{text-align:center;color:var(--muted);padding:65px 15px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;background:#f8fafd;padding:16px;border-radius:8px;color:#40546e}summary{cursor:pointer;font-weight:600}footer{font-size:11px;color:var(--muted);padding:24px 0} @media(max-width:760px){main{padding:25px 14px}h1{font-size:27px}.cards,.charts{grid-template-columns:1fr}.value{font-size:32px}.card,.panel{padding:18px}.table-panel{padding:18px 0}} @media print{body{background:white}main{max-width:none;padding:10px}.card,.panel{break-inside:avoid}details{display:block}}
 </style></head><body><main>
 <div class="eyebrow">MLX · 长上下文基准</div>
-''' + f'''<h1>{_esc(model)}</h1><p class="subtitle">背景 50K / 100K / 200K + 输入 2048 · 输出目标 480 · 每档一次</p><p class="hint">配置快照：默认配置不等于逐次请求实际启用状态，MTP 可能受上下文阈值限制。</p><div class="chips">{chips_html}</div>
-<div class="notice">本报告反映四档正式测试：背景 0 / 50K / 100K / 200K，每档先生成预热 1 次、再正式测量 1 次。预热不进入成绩；每次使用不同前缀，仍需查看实际缓存命中。单次采样不提供标准差、跨轮漂移或性能上限。TTFT 为服务端估算，不是客户端端到端首 token 延迟；“—”表示未测得或接口未提供。</div>
+''' + f'''<h1>{_esc(model)}</h1><p class="subtitle">背景 {_esc(depths_text)} + 输入 {_esc(pp_text)} · 输出目标 {_esc(output_target)} · 每档一次</p><p class="hint">配置快照：默认配置不等于逐次请求实际启用状态，MTP 可能受上下文阈值限制。</p><div class="chips">{chips_html}</div>
+<div class="notice">本报告反映{_esc(count_text)}档正式测试：背景 {_esc(depths_text)}，每档先生成预热 1 次、再正式测量 1 次。预热不进入成绩；每次使用不同前缀，仍需查看实际缓存命中。单次采样不提供标准差、跨轮漂移或性能上限。TTFT 为服务端估算，不是客户端端到端首 token 延迟；“—”表示未测得或接口未提供。</div>
 <div class="cards"><section class="card"><label>最佳生成吞吐 · TG</label><div class="value">{_fmt(best('tg'))} <span>tok/s</span></div><p>仅达到输出目标的有效样本；不足目标的原始值保留在表中，不是性能上限</p></section><section class="card orange"><label>最佳提示词处理吞吐 · PP</label><div class="value">{_fmt(best('pp'))} <span>tok/s</span></div><p>仅成功且确认无缓存命中的样本；原始值见下表</p></section><section class="card"><label>最低服务端估算 · TTFT</label><div class="value">{_fmt(ttft / 1000 if ttft is not None else None,2)} <span>s</span></div><p>prompt_ms + tokenize_ms，不含网络或排队等开销</p></section></div>
 <div class="charts">{_chart(runs,'tg','生成吞吐 · TG','#2469df')}{_chart(runs,'pp','提示词处理吞吐 · PP','#ea8730')}</div>
-<section class="panel table-panel"><h2>逐档测试结果</h2><div class="scroll"><table><thead><tr><th>目标 tokens</th><th>实际 prompt</th><th>PP · tok/s</th><th>TG · tok/s</th><th>TTFT 估算 · s</th><th>缓存 tokens</th><th>生成 tokens</th><th>峰值内存 · GB</th><th>上下文验证</th><th>状态</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div><p class="hint">横轴与目标档位为十进制 tokens（2,048 / 52,048 / 102,048 / 202,048），即背景深度加 2,048；聊天模板可能增加少量 tokens。以实际 prompt token 数核对长度；缓存与内存仅显示服务返回值。零缓存与未知缓存严格区分。</p></section>
-<section class="panel"><h2>方法与数据边界</h2><p class="hint">PP 与 TG 来自接口实测字段。目标长度与实际长度可能不同，请查阅逐档结果。缓存命中会影响 prompt 处理时间，不能把缓存后的吞吐当作冷启动吞吐。PP 最佳值与曲线仅纳入 cache_status=clean 、cached_n=0 且未标记无效的成功样本；其余原始 PP 值保留在表中。所有摘要与曲线排除失败样本；TG 摘要与曲线还排除输出不足或超出目标的样本。逐档峰值内存仅在该次响应明确返回时显示；接口未返回则为未测量，不用服务全局历史峰值代替。</p><p class="hint">本脚本对齐 Llama Benchy 的四档输入预算、输出目标与每档预热/正式次数，不复刻其语料或客户端计时。原生 MLX-Serve 套件包含预热与重复采样，本报告不是该套件的等价扩档。标准差：未测量 · 跨轮漂移：未测量 · 性能上限：未测量。未提供指标不使用推测值补齐。</p></section>
+<section class="panel table-panel"><h2>逐档测试结果</h2><div class="scroll"><table><thead><tr><th>目标 tokens</th><th>实际 prompt</th><th>PP · tok/s</th><th>TG · tok/s</th><th>TTFT 估算 · s</th><th>缓存 tokens</th><th>生成 tokens</th><th>峰值内存 · GB</th><th>上下文验证</th><th>状态</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div><p class="hint">横轴与目标档位为十进制 tokens（{_esc(targets_text)}），即背景深度加 {_esc(pp_text)}；聊天模板可能增加少量 tokens。以实际 prompt token 数核对长度；缓存与内存仅显示服务返回值。零缓存与未知缓存严格区分。</p></section>
+<section class="panel"><h2>方法与数据边界</h2><p class="hint">PP 与 TG 来自接口实测字段。目标长度与实际长度可能不同，请查阅逐档结果。缓存命中会影响 prompt 处理时间，不能把缓存后的吞吐当作冷启动吞吐。PP 最佳值与曲线仅纳入 cache_status=clean 、cached_n=0 且未标记无效的成功样本；其余原始 PP 值保留在表中。所有摘要与曲线排除失败样本；TG 摘要与曲线还排除输出不足或超出目标的样本。逐档峰值内存仅在该次响应明确返回时显示；接口未返回则为未测量，不用服务全局历史峰值代替。</p><p class="hint">本脚本对齐 Llama Benchy 的输入预算、输出目标与每档预热/正式次数，不复刻其语料或客户端计时。原生 MLX-Serve 套件包含预热与重复采样，本报告不是该套件的等价扩档。标准差：未测量 · 跨轮漂移：未测量 · 性能上限：未测量。未提供指标不使用推测值补齐。</p></section>
 <section class="panel" style="margin-top:20px"><details><summary>配置与来源 · 查看原始记录</summary><pre>{config_json}</pre></details></section><footer>生成时间：{_esc(generated_at)} · 自包含离线 HTML · 无外部脚本、字体或网络资源</footer></main></body></html>'''
     if report.get('measurement_source') == 'llama_benchy_client':
         # 复用同一版式，指标标签与方法说明保持独立，绝不伪装成服务端计时。

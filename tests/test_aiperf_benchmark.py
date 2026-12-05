@@ -15,6 +15,13 @@ bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
 
 
+class _Tty(io.StringIO):
+    """模拟交互终端：用于验证 TTY 探测分支，避免测试结果依赖运行环境。"""
+
+    def isatty(self):
+        return True
+
+
 class EndpointTests(unittest.TestCase):
     def test_endpoint_adds_and_keeps_v1(self):
         self.assertEqual(bench.endpoint('http://127.0.0.1:11234'), bench.DEFAULT_URL)
@@ -45,6 +52,41 @@ class ConcurrencyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.concurrencies(value)
 
+    def test_default_and_interactive_selection(self):
+        self.assertEqual(bench.DEFAULT_CONCURRENCY, (1, 2, 4, 8))
+        self.assertEqual(bench.normalize_level_text(' 1，2、4；8 '), '1,2,4,8')
+        with patch('builtins.print'):
+            self.assertEqual(bench.choose_levels(input_fn=lambda _: '', interactive=True), (1, 2, 4, 8))
+            self.assertEqual(bench.choose_levels(input_fn=lambda _: '1', interactive=True), (1, 2, 4, 8))
+            self.assertEqual(bench.choose_levels(input_fn=lambda _: '2', interactive=True), (1, 2, 4, 16))
+            answers = iter(['3', '1 2 4 32'])
+            self.assertEqual(bench.choose_levels(input_fn=lambda _: next(answers), interactive=True), (1, 2, 4, 32))
+            answers = iter(['9', '3', 'x,y', '1，2，4'])
+            self.assertEqual(bench.choose_levels(input_fn=lambda _: next(answers), interactive=True), (1, 2, 4))
+            # 自定义里 b/0/返回 回到上一级，再选预设；连续失败也回到上一级。
+            answers = iter(['3', 'b', '2'])
+            self.assertEqual(bench.choose_levels(input_fn=lambda _: next(answers), interactive=True), (1, 2, 4, 16))
+            answers = iter(['3', '0', '1'])
+            self.assertEqual(bench.choose_levels(input_fn=lambda _: next(answers), interactive=True), (1, 2, 4, 8))
+            answers = iter(['3', '返回', '2'])
+            self.assertEqual(bench.choose_levels(input_fn=lambda _: next(answers), interactive=True), (1, 2, 4, 16))
+            # q / Esc（含控制序列）也返回上一级。
+            for back in ('q', 'Q', '\x1b', '\x1b[A', 'esc'):
+                answers = iter(['3', back, '2'])
+                self.assertEqual(bench.choose_levels(input_fn=lambda _: next(answers), interactive=True),
+                                 (1, 2, 4, 16), msg=repr(back))
+            answers = iter(['3', 'x', 'x', 'x', '2'])
+            self.assertEqual(bench.choose_levels(input_fn=lambda _: next(answers), interactive=True), (1, 2, 4, 16))
+        self.assertEqual(bench.choose_levels(input_fn=lambda _: '2', interactive=False), (1, 2, 4, 8))
+        # 菜单层同样支持 0/q/Esc 直接返回上一级（不再报“请输入编号”）。
+        with patch('builtins.print'):
+            for back in ('0', 'q', 'Q', '\x1b', 'esc'):
+                with self.assertRaises(bench.UserBack, msg=repr(back)):
+                    bench.choose_levels(input_fn=lambda _: back, interactive=True)
+            self.assertEqual(bench.choose_levels(input_fn=lambda _: ' ', interactive=True), (1, 2, 4, 8))
+        with patch('builtins.print'), self.assertRaises(ValueError):
+            bench.choose_levels(input_fn=lambda _: (_ for _ in ()).throw(EOFError()), interactive=True)
+
 
 class CommandTests(unittest.TestCase):
     def test_default_command_warmup_single_concurrency(self):
@@ -72,6 +114,43 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn('--warmup-concurrency', cmd)
         self.assertNotIn('--auto-plot', cmd)
         self.assertEqual(cmd[cmd.index('--request-timeout-seconds') + 1], '120')
+
+    def test_ui_type_reaches_command(self):
+        cmd = bench.command('/bin/uvx', 'http://h', 'm', 'builtin', (1,), 8, None, 1, 60,
+                            Path('/tmp/a'), False, 'dashboard')
+        self.assertEqual(cmd[cmd.index('--ui-type') + 1], 'dashboard')
+
+    def test_resolve_ui_falls_back_without_tty(self):
+        plain = io.StringIO()
+        with patch('builtins.print'):
+            with patch.object(bench.sys, 'stdout', plain), patch.object(bench.sys, 'stdin', plain):
+                self.assertFalse(plain.isatty())
+                self.assertEqual(bench.resolve_ui('dashboard'), 'simple')  # 非终端不能用 Textual
+                self.assertEqual(bench.resolve_ui(None), 'simple')
+                self.assertEqual(bench.resolve_ui('none'), 'none')
+            with patch.object(bench.sys, 'stdout', _Tty()), patch.object(bench.sys, 'stdin', _Tty()):
+                self.assertEqual(bench.resolve_ui('dashboard'), 'dashboard')
+                self.assertEqual(bench.resolve_ui(None), 'dashboard')
+
+    def test_dashboard_hands_terminal_to_aiperf(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(bench.sys, 'stdout', _Tty()), patch.object(bench.sys, 'stdin', _Tty()), \
+                 patch.object(bench.subprocess, 'Popen') as popen:
+                process = popen.return_value
+                process.poll.return_value = 0
+                process.wait.return_value = 0
+                process.returncode = 0
+                code = bench.run('/bin/uvx', 'http://h', 'm',
+                                 {'kind': 'override', 'value': 'builtin', 'evidence': ['测试'], 'approximate': True},
+                                 (1,), 2, None, 0, 60, root / 'run', root, False, '', 'dashboard')
+        self.assertEqual(code, 0)
+        kwargs = popen.call_args.kwargs
+        # 继承终端：不重定向、不另开会话，Textual 才有 TTY 与键盘输入。
+        self.assertNotIn('stdout', kwargs)
+        self.assertNotIn('stdin', kwargs)
+        self.assertNotIn('start_new_session', kwargs)
+        self.assertEqual(popen.call_args.args[0][popen.call_args.args[0].index('--ui-type') + 1], 'dashboard')
 
     def test_environment_drops_ambient_credentials(self):
         with patch.dict(os.environ, {'OPENAI_API_KEY': 'x', 'HF_TOKEN': 'x', 'HTTPS_PROXY': 'x',

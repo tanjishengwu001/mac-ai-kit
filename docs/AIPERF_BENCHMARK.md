@@ -4,7 +4,7 @@
 
 ```bash
 bash start.sh aiperf-benchmark
-bash start.sh aiperf-benchmark --base-url http://127.0.0.1:11234/v1 --concurrency 1,4,8
+bash start.sh aiperf-benchmark --base-url http://127.0.0.1:11234/v1 --concurrency 1,2,4,8
 bash start.sh aiperf-benchmark --duration 60 --warmup 0
 bash start.sh script-help aiperf-benchmark
 ```
@@ -17,7 +17,7 @@ bash start.sh script-help aiperf-benchmark
 |---|---|---|---|
 | 测量对象 | 多并发下的延迟、吞吐、错误率 | 单请求上下文吞吐 | 单请求长上下文吞吐 |
 | 输入预算 | aiperf 合成语料 | pp 2048 + 背景档 | 2048 + 背景档 |
-| 停止条件 | 每档请求数或时长 | 固定档位各一次 | 固定四档各一次 |
+| 停止条件 | 每档请求数或时长 | 固定档位各一次 | 所选档位（预设或自定义）各一次 |
 | 主要指标 | TTFT、请求时延、ITL、tok/s、req/s | PP / TG / 端到端首 token | 服务端原生 PP / TG |
 
 三者语料、采样与计时口径不同，**结果不可直接互比**。本项回答的是“并发升高时服务如何退化”，不是“这个模型多快”。
@@ -31,10 +31,20 @@ bash start.sh script-help aiperf-benchmark
 
 ## 默认参数
 
-- 并发档位 `1,4,8`（`--concurrency`，最多 8 档，1–1024）。按并发档展开，每档独立预热、独立测量。
+- 并发档位默认 `1,2,4,8`（最多 8 档，1–1024）。按并发档展开，每档独立预热、独立测量。终端里会先给两个预设，也可自定义：
+  1. **标准四档** `1 / 2 / 4 / 8`（默认）
+  2. **高并发四档** `1 / 2 / 4 / 16`（16 并发单档耗时最长）
+  3. **自定义**：逗号或空格分隔，支持中文逗号/顿号，1–1024，最多 8 档，最多重试 3 次；输入 `b`、`q`、`0` 或 `返回`（或按 `Esc`）回到上一级，连续失败也退回菜单。`Esc` 在多数终端需再按回车才会被读到，附带控制序列同样识别为返回
+
+  用 `--concurrency` 可直接跳过选择，例如 `--concurrency 1,2,4,16`；非交互环境（管道、脚本）自动使用默认 `1,2,4,8`。档位菜单本身也接受 `0`、`q`、`Esc` 返回上一级 Benchmark 菜单，退出码 0，不发起请求。
 - 每档 40 请求（`--request-count`，1–100000）；或用 `--duration 秒`（5–86400）按时长停止，两者只能选一个。
 - 预热：每档 1 次、并发固定为 1（`--warmup`）。`--warmup 0` 关闭。预热只消冷启动，正式阶段才施加所选并发。
 - 输入输出长度、端点为 chat + streaming、单请求超时 600 秒（`--timeout`）。不改服务端配置。
+- 运行界面 `--ui-type`（别名 `--ui`）：
+  - `dashboard`（默认）：aiperf 的 Textual 实时面板，显示当前请求数、并发 worker、实时延迟与吞吐。需要真实终端，子进程直接继承 stdin/stdout/stderr；面板内按 `q` 退出面板、`Ctrl-C` 终止测试。**该模式不写逐行 `run.log`**（全屏重绘写日志没有意义），`run.log` 只留一行说明，指标与产物仍来自 `artifacts/`。
+  - `simple`：tqdm 进度条（`Profiling: 45/120`），同时完整写入 `run.log`；日志经转发时保留 `\r` 与控制序列，所以进度条能原地刷新。
+  - `none`：仅应用日志，适合管道/CI。
+  - 非交互环境（输出被重定向、cron、CI）请求 `dashboard` 会自动降级为 `simple` 并提示，不会吐出 TUI 控制字符。
 
 执行的命令形状：
 
@@ -42,9 +52,9 @@ bash start.sh script-help aiperf-benchmark
 uvx --from aiperf==0.13.0 aiperf profile \
   --url <去 /v1 的地址> --model <选中的模型> \
   --endpoint-type chat --streaming --tokenizer <词表> \
-  --concurrency 1,4,8 --request-count 40 \
+  --concurrency 1,2,4,8 --request-count 40 \
   --warmup-request-count 1 --warmup-concurrency 1 \
-  --ui-type simple --artifact-dir <报告目录>/artifacts \
+  --ui-type dashboard --artifact-dir <报告目录>/artifacts \
   --request-timeout-seconds 600 --auto-plot
 ```
 

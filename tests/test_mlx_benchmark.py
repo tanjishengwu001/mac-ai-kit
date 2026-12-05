@@ -193,6 +193,95 @@ class Tests(unittest.TestCase):
         _, metrics, _ = bench.parse_response({'timings': {'prompt_ms': float('nan'), 'predicted_n': -1}}, 50000, 1)
         self.assertIsNone(metrics['prompt_ms'])
         self.assertIsNone(metrics['predicted_n'])
+    def test_parse_depths(self):
+        self.assertEqual(bench.parse_depths('0,100000,200000,300000,500000'), (0, 100000, 200000, 300000, 500000))
+        self.assertEqual(bench.parse_depths(' 0 ， 500 '), (0, 500))
+        self.assertEqual(bench.parse_depths('0,100K,200K,300K,500K'), (0, 100000, 200000, 300000, 500000))
+        self.assertEqual(bench.parse_depths('0 100k 200K'), (0, 100000, 200000))
+        self.assertEqual(bench.parse_depths('0、50K、100K'), (0, 50000, 100000))
+        self.assertEqual(bench.parse_depths('500K, 0, 100K'), (0, 100000, 500000))  # 自动升序
+        self.assertEqual(bench.parse_depths('1.5K'), (1500,))
+        self.assertEqual(bench.parse_depths('0.1M'), (100000,))
+        for bad in ('', '  ', 'abc', '0,K', '0,-1', '0,2000001', '0,0.5', '0,0,100K'):
+            with self.assertRaises(ValueError, msg=bad):
+                bench.parse_depths(bad)
+    def test_depth_menu_selection(self):
+        with patch('builtins.print'):
+            self.assertEqual(bench.choose_depths(input_fn=lambda _: '', interactive=True), bench.DEPTHS)
+            self.assertEqual(bench.choose_depths(input_fn=lambda _: '1', interactive=True), bench.DEPTHS)
+            self.assertEqual(bench.choose_depths(input_fn=lambda _: '2', interactive=True),
+                             (0, 100000, 200000, 300000, 500000))
+            answers = iter(['3', '0 100K 200K'])
+            self.assertEqual(bench.choose_depths(input_fn=lambda _: next(answers), interactive=True),
+                             (0, 100000, 200000))
+            answers = iter(['9', '3', 'oops', '0,100K', ])
+            self.assertEqual(bench.choose_depths(input_fn=lambda _: next(answers), interactive=True),
+                             (0, 100000))
+            # 大小档混用又漏写 K：先要求确认，拒绝后重新输入。
+            answers = iter(['3', '0,200,50K', 'n', '0,200K,50K'])
+            self.assertEqual(bench.choose_depths(input_fn=lambda _: next(answers), interactive=True),
+                             (0, 50000, 200000))
+            answers = iter(['3', '0,200,50K', 'y'])
+            self.assertEqual(bench.choose_depths(input_fn=lambda _: next(answers), interactive=True),
+                             (0, 200, 50000))
+            # 自定义里输入 b/返回 回到上一级，再选预设；连续失败也回到上一级而非取消。
+            answers = iter(['3', 'b', '2'])
+            self.assertEqual(bench.choose_depths(input_fn=lambda _: next(answers), interactive=True),
+                             (0, 100000, 200000, 300000, 500000))
+            answers = iter(['3', '返回', '1'])
+            self.assertEqual(bench.choose_depths(input_fn=lambda _: next(answers), interactive=True), bench.DEPTHS)
+            # q / 0 / Esc 也返回；但 0 带其他档位时仍是背景 0 本身。
+            for back in ('q', 'Q', '0', '\x1b', '\x1b[A', 'esc'):
+                answers = iter(['3', back, '2'])
+                self.assertEqual(bench.choose_depths(input_fn=lambda _: next(answers), interactive=True),
+                                 (0, 100000, 200000, 300000, 500000), msg=repr(back))
+            answers = iter(['3', '0,100K'])
+            self.assertEqual(bench.choose_depths(input_fn=lambda _: next(answers), interactive=True),
+                             (0, 100000))
+            answers = iter(['3', 'x', 'y', 'z', '2'])
+            self.assertEqual(bench.choose_depths(input_fn=lambda _: next(answers), interactive=True),
+                             (0, 100000, 200000, 300000, 500000))
+        self.assertEqual(bench.choose_depths(input_fn=lambda _: '2', interactive=False), bench.DEPTHS)
+        # 菜单层同样支持 0/q/Esc 直接返回上一级（不再报“请输入编号”）。
+        with patch('builtins.print'):
+            for back in ('0', 'q', 'Q', '\x1b', 'esc'):
+                with self.assertRaises(bench.UserBack, msg=repr(back)):
+                    bench.choose_depths(input_fn=lambda _: back, interactive=True)
+            self.assertEqual(bench.choose_depths(input_fn=lambda _: ' ', interactive=True), bench.DEPTHS)
+        with patch('builtins.print'), self.assertRaises(ValueError):
+            bench.choose_depths(input_fn=lambda _: (_ for _ in ()).throw(EOFError()), interactive=True)
+    def test_profile_argument_reaches_report(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(bench, 'Client', return_value=FakeClient()), \
+             patch.object(bench, 'choose_model', return_value='mock'), \
+             patch.object(bench, 'run_benchmark', return_value={'results': []}) as run:
+            self.assertEqual(bench.main(['--profile', 'extended', '--base-url', 'http://localhost:11234/v1',
+                                         '--output', folder]), 0)
+        self.assertEqual(run.call_args.args[5], (0, 100000, 200000, 300000, 500000))
+        with self.assertRaises(SystemExit):
+            bench.main(['--profile', 'extended', '--depths', '0,100K'])  # 两者互斥
+    def test_menu_back_exits_cleanly(self):
+        # 在档位菜单按 q/0/Esc：不算失败，退出码 0，让 start.sh 回到 Benchmark 菜单。
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(bench, 'Client', return_value=FakeClient()), \
+             patch.object(bench, 'choose_model', return_value='mock'), \
+             patch.object(bench, 'choose_depths', side_effect=bench.UserBack()), \
+             patch.object(bench, 'run_benchmark') as run, patch('builtins.print'):
+            self.assertEqual(bench.main(['--base-url', 'http://localhost:11234/v1', '--output', folder]), 0)
+            self.assertFalse(run.called)
+    def test_custom_depths_flow(self):
+        client = FakeClient(ctx=12000)
+        with tempfile.TemporaryDirectory() as folder:
+            report = bench.run_benchmark(client, 'mock', folder, depths=(0, 4000, 8000))
+            page = (Path(folder) / 'report.html').read_text()
+        self.assertEqual([r['background_depth'] for r in report['results']], [0, 4000, 8000])
+        self.assertEqual([r['target_tokens'] for r in report['results']], [2048, 6048, 10048])
+        self.assertEqual(report['config']['background_depths'], [0, 4000, 8000])
+        # 10,048 + 480 + 512 <= 12,000，三档都应实际发出并完成。
+        self.assertEqual([r['status'] for r in report['results']], ['success', 'success', 'success'])
+        self.assertIn('背景 0 / 4K / 8K', page)
+        self.assertIn('三档正式测试', page)
+        self.assertNotIn('背景 0 / 50K / 100K / 200K', page)
 
 
 if __name__ == '__main__':
